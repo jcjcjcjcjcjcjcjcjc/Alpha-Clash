@@ -15,8 +15,9 @@ ent_coef. The winner's weights are kept. A draw keeps the side with more
 towers, then more tower damage, otherwise the unperturbed parent. Collected
 winners are averaged and perturbed again. The two best distinct winners are
 also written to clash_ppo2_a.zip and clash_ppo2_b.zip when that run finishes.
-clash_ppo2.zip is overwritten only when the existing 20-match eval gate
-passes. Importing this file does not start that loop.
+clash_ppo2.zip is overwritten only when a fresh 20-match eval wins more
+games than the same eval of the weights loaded at the start. Clean wins do
+not count. Importing this file does not start that loop.
 
 `python train_clash2.py --watch-top2` loads those two zips and plays one
 windowed match, A on the player side and B as the mirrored opponent. It does
@@ -58,11 +59,10 @@ clear perfect-win bonus:
 The card-variety bonus is 1.12. A card left unused keeps stacking 0.10 per decision until it is played.
 
 `python train_clash.py` loads clash_ppo2.zip and trains about 200_000 more
-steps, or about 30 minutes, whichever is shorter. It then plays 20
-deterministic matches. If that score is at least 4 wins and 4 clean wins,
-the zip is overwritten. If it is worse, clash_ppo2.zip is left as-is and the
-new weights are written to clash_ppo_cannon.zip. `--play` always loads
-clash_ppo2.zip.
+steps, or about 30 minutes, whichever is shorter. Before and after that
+session it plays 20 deterministic matches against the random opponent. The
+zip is overwritten only when the new win count is strictly higher. Otherwise
+the file on disk is left as-is. `--play` always loads clash_ppo2.zip.
 
 Observation is one flat Box in [-1, 1]: both elixirs, time left, six tower
 HP fractions, four hand costs, a one-hot of the four cards in hand, two
@@ -79,7 +79,7 @@ import time
 
 import numpy as np
 
-GAME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Alpha_Clash.py")
+GAME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Clash_Simulator.py")
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2.zip")
 CHAMPION_A_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2_a.zip")
 CHAMPION_B_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2_b.zip")
@@ -142,13 +142,7 @@ ENT_COEF = 0.08
 VF_COEF = 0.5
 TOTAL_TIMESTEPS = 200_000
 EVAL_MATCHES = 20
-# Previous best: 4 wins out of 20, all 4 with every player tower standing.
-BEST_WINS = 4
-BEST_CLEAN = 4
 WALL_MINUTES = 30.0
-CANNON_MODEL_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "clash_ppo_cannon.zip",
-)
 
 
 def configure_display(play):
@@ -462,9 +456,26 @@ def smoke(env_cls):
     env.close()
 
 
-def score_keeps_best(wins, clean):
-    """True when the new 20-match score is at least 4 wins and 4 clean wins."""
-    return (clean, wins) >= (BEST_CLEAN, BEST_WINS)
+def _save_main_if_more_wins(model, before_wins, after_wins):
+    """Overwrite clash_ppo2.zip only when the new win count is strictly higher.
+
+    Clean wins are ignored. A tie or a drop leaves the file untouched and
+    does not write a fallback zip.
+    """
+    if after_wins > before_wins:
+        model.save(MODEL_PATH)
+        print(
+            "SAVED", MODEL_PATH,
+            "wins %d -> %d" % (before_wins, after_wins),
+            flush=True,
+        )
+        return True
+    print(
+        "KEPT", MODEL_PATH,
+        "wins %d -> %d" % (before_wins, after_wins),
+        flush=True,
+    )
+    return False
 
 
 def train(env_cls, timesteps, minutes):
@@ -509,6 +520,13 @@ def train(env_cls, timesteps, minutes):
     env = DummyVecEnv([make])
     model = PPO.load(MODEL_PATH, env=env, device="cpu")
     model.ent_coef = ENT_COEF
+    before_wins, before_clean = evaluate(model, env_cls)
+    print(
+        "BEFORE", MODEL_PATH,
+        "wins=%d/%d clean=%d (clean ignored)"
+        % (before_wins, EVAL_MATCHES, before_clean),
+        flush=True,
+    )
     start_ts = int(model.num_timesteps)
     print("CONTINUE from", MODEL_PATH, "loaded_timesteps", start_ts, flush=True)
     started = time.time()
@@ -522,25 +540,18 @@ def train(env_cls, timesteps, minutes):
     added = int(model.num_timesteps) - start_ts
     stop_reason = callback.stop_reason or "timesteps"
     wins, clean = evaluate(model, env_cls)
-    kept = score_keeps_best(wins, clean)
-    if kept:
-        model.save(MODEL_PATH)
-        play_path = MODEL_PATH
-        print("SAVED", MODEL_PATH, "wins=%d clean=%d" % (wins, clean), flush=True)
-    else:
-        model.save(CANNON_MODEL_PATH)
-        play_path = MODEL_PATH
-        print(
-            "KEPT", MODEL_PATH, "WROTE", CANNON_MODEL_PATH,
-            "wins=%d clean=%d" % (wins, clean),
-            flush=True,
-        )
+    print(
+        "AFTER", MODEL_PATH,
+        "wins=%d/%d clean=%d (clean ignored)" % (wins, EVAL_MATCHES, clean),
+        flush=True,
+    )
+    kept = _save_main_if_more_wins(model, before_wins, wins)
     elapsed = time.time() - started
     print(
-        "DONE added=%d stop=%s wins=%d/%d clean=%d/%d kept_best=%s play=%s seconds=%.1f zip_bytes=%d"
+        "DONE added=%d stop=%s before_wins=%d after_wins=%d/%d kept=%s play=%s seconds=%.1f zip_bytes=%d"
         % (
-            added, stop_reason, wins, EVAL_MATCHES, clean, EVAL_MATCHES,
-            kept, play_path, elapsed, os.path.getsize(play_path),
+            added, stop_reason, before_wins, wins, EVAL_MATCHES,
+            kept, MODEL_PATH, elapsed, os.path.getsize(MODEL_PATH),
         ),
         flush=True,
     )
@@ -794,7 +805,8 @@ def train_self_play(env_cls, timesteps, minutes):
     model.learn(). The random opponent does not act in these matches. Winners
     are still averaged for the next parent. The two best distinct winners are
     written to clash_ppo2_a.zip and clash_ppo2_b.zip when the run finishes.
-    clash_ppo2.zip is written only by the same 20-match gate as train().
+    clash_ppo2.zip is overwritten only when the new 20-match win count is
+    strictly higher than the count for the weights loaded at the start.
     """
     from stable_baselines3 import PPO
 
@@ -804,6 +816,13 @@ def train_self_play(env_cls, timesteps, minutes):
 
     model = PPO.load(MODEL_PATH, device="cpu")
     model.ent_coef = ENT_COEF
+    before_wins, before_clean = evaluate(model, env_cls)
+    print(
+        "BEFORE", MODEL_PATH,
+        "wins=%d/%d clean=%d (clean ignored)"
+        % (before_wins, EVAL_MATCHES, before_clean),
+        flush=True,
+    )
     keys, original = _policy_snapshot(model)
     winners = []
     steps = 0
@@ -840,29 +859,22 @@ def train_self_play(env_cls, timesteps, minutes):
         _save_top_champions(model, keys, winners)
         _load_policy_vectors(model, keys, final)
         wins, clean = evaluate(model, env_cls)
-        kept_best = score_keeps_best(wins, clean)
-        if kept_best:
-            model.save(MODEL_PATH)
-            play_path = MODEL_PATH
-            print("SAVED", MODEL_PATH, "wins=%d clean=%d" % (wins, clean), flush=True)
-        else:
-            model.save(CANNON_MODEL_PATH)
-            play_path = MODEL_PATH
-            print(
-                "KEPT", MODEL_PATH, "WROTE", CANNON_MODEL_PATH,
-                "wins=%d clean=%d" % (wins, clean),
-                flush=True,
-            )
+        print(
+            "AFTER", MODEL_PATH,
+            "wins=%d/%d clean=%d (clean ignored)" % (wins, EVAL_MATCHES, clean),
+            flush=True,
+        )
+        kept = _save_main_if_more_wins(model, before_wins, wins)
         elapsed = time.time() - started
         print(
-            "SELF-PLAY DONE steps=%d winners=%d wins=%d/%d clean=%d/%d kept_best=%s play=%s seconds=%.1f"
+            "SELF-PLAY DONE steps=%d winners=%d before_wins=%d after_wins=%d/%d kept=%s play=%s seconds=%.1f"
             % (
-                steps, len(winners), wins, EVAL_MATCHES, clean, EVAL_MATCHES,
-                kept_best, play_path, elapsed,
+                steps, len(winners), before_wins, wins, EVAL_MATCHES,
+                kept, MODEL_PATH, elapsed,
             ),
             flush=True,
         )
-        return wins, clean, kept_best
+        return wins, clean, kept
     finally:
         game.set_opponent(None)
 
