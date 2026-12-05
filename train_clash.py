@@ -38,10 +38,10 @@ Gaussian noise on self-play child weights:
     n_steps       4096
     batch_size    512
     n_epochs      10
-    gamma         0.995
+    gamma         0.93
     gae_lambda    0.95
     clip_range    0.2
-    ent_coef      0.32
+    ent_coef      0.24
     vf_coef       0.5
 
 Each env step advances 2.0 seconds of match time. Action 0 plays nothing.
@@ -143,10 +143,10 @@ LEARNING_RATE = 3e-4
 N_STEPS = 4096
 BATCH_SIZE = 512
 N_EPOCHS = 10
-GAMMA = 0.995
+GAMMA = 0.93
 GAE_LAMBDA = 0.95
 CLIP_RANGE = 0.2
-ENT_COEF = 0.32
+ENT_COEF = 0.24
 VF_COEF = 0.5
 TOTAL_TIMESTEPS = 200_000
 EVAL_MATCHES = 20
