@@ -1,0 +1,584 @@
+"""PPO agent for the pygame Clash Royale simulator.
+
+`python train_clash.py` loads docs/clash_ppo2.zip and keeps training. It does
+not start a new network. `--play` loads that same zip.
+
+The opponent is the random player already in the game: it waits a random
+few seconds, then plays a random affordable card on a random legal tile.
+That timer still runs inside the sim. Combat, projectiles, and elixir are
+not skipped.
+
+Hyperparameters, unchanged from the first run:
+
+    algorithm     Stable-Baselines3 PPO, MlpPolicy
+    learning_rate 3e-4
+    n_steps       4096
+    batch_size    512
+    n_epochs      10
+    gamma         0.995
+    gae_lambda    0.95
+    clip_range    0.2
+    ent_coef      0.08
+    vf_coef       0.5
+
+Each env step advances 2.0 seconds of match time. Action 0 plays nothing.
+The other actions pick one of the four hand slots and a deploy point:
+a 4 by 4 grid on the player half, plus four pocket tiles.
+
+Reward, per step, same shaping as before, plus a small explore bonus and a
+clear perfect-win bonus:
+    + opposing tower HP removed / 1000
+    - own tower HP removed / 1000
+    + opposing troop HP removed / 500    (knight, archer, giant)
+    - own troop HP removed / 8000
+    - 0.05 while elixir is capped at 10
+    - 0.10 for an illegal action, including a cannon dropped on a blocked cell
+    - 3.0 for each player tower destroyed this step
+    + 1.12 when a legal deploy's card differs from the previous legal deploy
+    + 0.168 when a legal deploy's tile differs from the previous legal deploy
+    + 0.10 for each decision a card has gone unused, paid when it is played
+    - 0.30 for a legal deploy with no enemy troop inside that card's range,
+      unless elixir is already at 10
+    + 1 victory / -1 defeat / 0 draw when the match ends
+    + 8 extra when the match is a win and all 3 player towers are standing
+The card-variety bonus is 1.12. A card left unused keeps stacking 0.10 per decision until it is played.
+
+`python train_clash.py` loads clash_ppo2.zip and trains about 200_000 more
+steps, or about 30 minutes, whichever is shorter. It then plays 20
+deterministic matches. If that score is at least 4 wins and 4 clean wins,
+the zip is overwritten. If it is worse, clash_ppo2.zip is left as-is and the
+new weights are written to clash_ppo_cannon.zip. `--play` always loads
+clash_ppo2.zip.
+
+Observation is one flat Box in [-1, 1]: both elixirs, time left, six tower
+HP fractions, four hand costs, a one-hot of the four cards in hand, two
+pocket-open flags, then 16 padded units (x, y, hp fraction, side, kind).
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import os
+import sys
+import time
+
+import numpy as np
+
+GAME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Alpha_HEHEHEHA.py")
+MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2.zip")
+
+# 4 x 4 on the player's half. Checked against the towers so a fresh match
+# accepts every one of these. y grows toward the opponent.
+HALF_POSITIONS = tuple(
+    (x, y)
+    for x in (1.5, 6.0, 12.0, 16.5)
+    for y in (2.0, 9.0, 11.5, 14.0)
+)
+# Used only once that lane's enemy princess has fallen. Until then the game
+# rejects them and the env punishes the action.
+POCKET_POSITIONS = (
+    (3.0, 18.2),
+    (3.0, 21.5),
+    (15.0, 18.2),
+    (15.0, 21.5),
+)
+POSITIONS = HALF_POSITIONS + POCKET_POSITIONS
+
+STEP_SECONDS = 2.0
+MAX_UNITS = 16
+UNIT_FEATURES = 8  # x, y, hp fraction, side, four kind bits
+KINDS = ("knight", "archer", "giant", "cannon")
+
+# elixir, enemy elixir, time, 6 towers, 4 costs, 16 one-hot, 2 pockets, units
+OBS_DIM = 2 + 1 + 6 + 4 + (4 * 4) + 2 + MAX_UNITS * UNIT_FEATURES
+
+TOWER_SCALE = 1000.0
+# Split from the old shared 1/2000 troop weight.
+# Enemy troop HP removed is 4x; own troop HP lost is 1/4.
+ENEMY_TROOP_SCALE = 500.0
+OWN_TROOP_SCALE = 8000.0
+LEAK_PENALTY = 0.05
+ILLEGAL_PENALTY = 0.10
+WIN_BONUS = 1.0
+LOSS_PENALTY = 1.0
+# Extra end-of-match bonus: a win that still has king and both princesses.
+PERFECT_WIN_BONUS = 8.0
+# Charged once, on the step a player tower actually falls.
+TOWER_LOST_PENALTY = 3.0
+# Legal-deploy variety. The idle bonus stacks once per decision the card sits out.
+EXPLORE_CARD = 1.12
+EXPLORE_TILE = 0.168
+IDLE_PER_STEP = 0.10
+# A deploy with no enemy troop in that card's range. Skipped while elixir is full.
+NO_TARGET_PENALTY = 0.30
+
+LEARNING_RATE = 3e-4
+N_STEPS = 4096
+BATCH_SIZE = 512
+N_EPOCHS = 10
+GAMMA = 0.995
+GAE_LAMBDA = 0.95
+CLIP_RANGE = 0.2
+ENT_COEF = 0.08
+VF_COEF = 0.5
+TOTAL_TIMESTEPS = 200_000
+EVAL_MATCHES = 20
+# Previous best: 4 wins out of 20, all 4 with every player tower standing.
+BEST_WINS = 4
+BEST_CLEAN = 4
+WALL_MINUTES = 30.0
+CANNON_MODEL_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "clash_ppo_cannon.zip",
+)
+
+
+def configure_display(play):
+    """Training never opens a window. --play uses DISPLAY when it exists."""
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+    if play and os.environ.get("DISPLAY"):
+        os.environ.pop("SDL_VIDEODRIVER", None)
+        return
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+
+
+def load_game():
+    spec = importlib.util.spec_from_file_location("clash_royale_game", GAME_PATH)
+    module = importlib.util.module_from_spec(spec)
+    # dataclass looks the class up in sys.modules while the file is loading.
+    sys.modules["clash_royale_game"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def observe(game):
+    """Flat float vector. Empty unit slots stay at 0."""
+    values = [
+        game.elixir / game_mod.ELIXIR_MAX,
+        game.enemy_elixir / game_mod.ELIXIR_MAX,
+        game.time_left / game_mod.MATCH_SECONDS,
+    ]
+    for side, kind, lane in (
+        ("player", "king", ""),
+        ("player", "princess", "left"),
+        ("player", "princess", "right"),
+        ("enemy", "king", ""),
+        ("enemy", "princess", "left"),
+        ("enemy", "princess", "right"),
+    ):
+        values.append(_tower_fraction(game, side, kind, lane))
+    hand = list(game.hand)
+    for card_id in hand:
+        values.append(game_mod.CARDS[card_id].cost / 5.0)
+    for card_id in hand:
+        for name in game_mod.HAND_ORDER:
+            values.append(1.0 if card_id == name else 0.0)
+    values.append(1.0 if game._pocket_open("left") else 0.0)
+    values.append(1.0 if game._pocket_open("right") else 0.0)
+
+    units = [unit for unit in game.units if unit.alive and unit.hp > 0]
+    units.sort(key=lambda unit: (abs(unit.y - 16.0), 0 if unit.side == "player" else 1))
+    for unit in units[:MAX_UNITS]:
+        kind_bits = [1.0 if unit.kind == name else 0.0 for name in KINDS]
+        values.extend((
+            unit.x / game_mod.ARENA_X,
+            unit.y / game_mod.ARENA_Y,
+            0.0 if unit.max_hp <= 0 else unit.hp / float(unit.max_hp),
+            1.0 if unit.side == "player" else -1.0,
+            *kind_bits,
+        ))
+    values.extend([0.0] * UNIT_FEATURES * (MAX_UNITS - min(len(units), MAX_UNITS)))
+    obs = np.asarray(values, dtype=np.float32)
+    if obs.shape != (OBS_DIM,):
+        raise RuntimeError("observation length %s != %s" % (obs.shape, OBS_DIM))
+    return obs
+
+
+def _tower_fraction(game, side, kind, lane):
+    for tower in game.towers:
+        if tower.side != side or tower.kind != kind:
+            continue
+        if kind == "princess" and tower.lane != lane:
+            continue
+        if tower.max_hp <= 0:
+            return 0.0
+        return tower.hp / float(tower.max_hp)
+    return 0.0
+
+
+def player_towers_standing(game):
+    """How many of the player's king and two princess towers are still up."""
+    standing = 0
+    for kind, lane in (("king", ""), ("princess", "left"), ("princess", "right")):
+        if _tower_fraction(game, "player", kind, lane) > 0.0:
+            standing += 1
+    return standing
+
+
+def _action_choice(action):
+    """Hand slot and tile for a deploy action. None when the action plays nothing."""
+    action = int(action)
+    if action <= 0:
+        return None
+    index = action - 1
+    npos = len(POSITIONS)
+    if index < 0 or index >= 4 * npos:
+        return None
+    return index // npos, POSITIONS[index % npos]
+
+
+def _enemy_in_range(game, card_id, x, y):
+    """True when an enemy troop is inside this card's attack range of the drop."""
+    reach = game_mod.CARDS[card_id].attack_range
+    for unit in game.units:
+        if unit.side != "enemy" or not unit.alive or unit.hp <= 0:
+            continue
+        if unit.kind == "cannon":
+            continue
+        dx = unit.x - x
+        dy = unit.y - y
+        if (dx * dx + dy * dy) ** 0.5 <= reach + unit.radius:
+            return True
+    return False
+
+
+def apply_action(game, action):
+    """Return True when the action is legal. Action 0 is always legal."""
+    action = int(action)
+    if action == 0:
+        return True
+    index = action - 1
+    npos = len(POSITIONS)
+    if index < 0 or index >= 4 * npos:
+        return False
+    hand_index = index // npos
+    x, y = POSITIONS[index % npos]
+    return game.try_deploy(hand_index, x, y)
+
+
+def step_reward(game, before_towers, before_units, before_towers_lost, illegal):
+    dealt_towers = game.tower_damage["player"] - before_towers["player"]
+    taken_towers = game.tower_damage["enemy"] - before_towers["enemy"]
+    dealt_troops = game.unit_damage["player"] - before_units["player"]
+    taken_troops = game.unit_damage["enemy"] - before_units["enemy"]
+    reward = (dealt_towers - taken_towers) / TOWER_SCALE
+    reward += dealt_troops / ENEMY_TROOP_SCALE
+    reward -= taken_troops / OWN_TROOP_SCALE
+    towers_lost = game.towers_destroyed["enemy"] - before_towers_lost
+    if towers_lost > 0:
+        reward -= TOWER_LOST_PENALTY * towers_lost
+    if game.elixir >= game_mod.ELIXIR_MAX - 1e-6:
+        reward -= LEAK_PENALTY
+    if illegal:
+        reward -= ILLEGAL_PENALTY
+    if game.result == "victory":
+        reward += WIN_BONUS
+        if player_towers_standing(game) == 3:
+            reward += PERFECT_WIN_BONUS
+    elif game.result == "defeat":
+        reward -= LOSS_PENALTY
+    return float(reward)
+
+
+# Filled in by main() before the env class is instantiated.
+game_mod = None
+
+
+def _require_game():
+    if game_mod is None:
+        raise RuntimeError("game module is not loaded")
+    return game_mod
+
+
+class ClashEnv:
+    """Built after gymnasium is imported so this file can document itself cheaply."""
+
+
+def build_env_class():
+    import gymnasium as gym
+    from gymnasium import spaces
+
+    class Env(gym.Env):
+        metadata = {"render_modes": ["human", "rgb_array"]}
+
+        def __init__(self, render_mode=None):
+            _require_game()
+            super().__init__()
+            self.render_mode = render_mode
+            self.game = game_mod.Game(headless=render_mode != "human")
+            self.action_space = spaces.Discrete(1 + 4 * len(POSITIONS))
+            self.observation_space = spaces.Box(
+                low=-1.0, high=1.0, shape=(OBS_DIM,), dtype=np.float32,
+            )
+            self.prev_card = None
+            self.prev_cell = None
+            self.card_idle = {name: 0 for name in KINDS}
+
+        def reset(self, *, seed=None, options=None):
+            super().reset(seed=seed)
+            if seed is not None:
+                import random
+                random.seed(seed)
+            self.game.reset_match()
+            self.prev_card = None
+            self.prev_cell = None
+            self.card_idle = {name: 0 for name in KINDS}
+            return observe(self.game), {}
+
+        def step(self, action):
+            choice = _action_choice(action)
+            card_id = None
+            cell = None
+            if choice is not None:
+                hand_index, cell = choice
+                if 0 <= hand_index < len(self.game.hand):
+                    card_id = self.game.hand[hand_index]
+            leaking = self.game.elixir >= game_mod.ELIXIR_MAX - 1e-6
+            legal = apply_action(self.game, action)
+            before_towers = dict(self.game.tower_damage)
+            before_units = dict(self.game.unit_damage)
+            before_towers_lost = self.game.towers_destroyed["enemy"]
+            self.game.update(STEP_SECONDS)
+            reward = step_reward(
+                self.game, before_towers, before_units, before_towers_lost, not legal,
+            )
+            if legal and card_id is not None:
+                if self.prev_card is not None and card_id != self.prev_card:
+                    reward += EXPLORE_CARD
+                if self.prev_cell is not None and cell != self.prev_cell:
+                    reward += EXPLORE_TILE
+                reward += IDLE_PER_STEP * self.card_idle.get(card_id, 0)
+                if (
+                    not leaking
+                    and cell is not None
+                    and not _enemy_in_range(self.game, card_id, cell[0], cell[1])
+                ):
+                    reward -= NO_TARGET_PENALTY
+                for name in KINDS:
+                    self.card_idle[name] = self.card_idle.get(name, 0) + 1
+                self.card_idle[card_id] = 0
+                self.prev_card = card_id
+                self.prev_cell = cell
+            terminated = self.game.result is not None
+            info = {
+                "illegal": not legal,
+                "result": self.game.result,
+                "elixir": self.game.elixir,
+            }
+            return observe(self.game), reward, terminated, False, info
+
+        def render(self):
+            self.game.draw()
+            if self.render_mode == "human":
+                import pygame
+                pygame.display.flip()
+            return np.transpose(pygame_surface_array(self.game), (1, 0, 2))
+
+        def close(self):
+            return None
+
+    return Env
+
+
+def pygame_surface_array(game):
+    import pygame
+    return pygame.surfarray.array3d(game.screen)
+
+
+def smoke(env_cls):
+    """Reset, take one random action, and confirm a legal drop is accepted."""
+    env = env_cls()
+    obs, _info = env.reset(seed=0)
+    assert env.observation_space.contains(obs), obs.shape
+    action = int(env.action_space.sample())
+    obs2, reward, terminated, truncated, info = env.step(action)
+    assert env.observation_space.contains(obs2)
+    assert not truncated
+    # Hand slot 0 is the knight at the start of a match, and the first grid
+    # point sits on open player grass.
+    env.reset()
+    _obs3, reward_ok, _term, _trunc, info_ok = env.step(1)
+    assert info_ok["illegal"] is False, info_ok
+    assert info_ok["elixir"] < 5.0
+    print(
+        "SMOKE ok  obs", tuple(obs.shape),
+        "random_action", action,
+        "reward", round(reward, 4),
+        "terminated", terminated,
+        "legal_drop_reward", round(reward_ok, 4),
+        flush=True,
+    )
+    env.close()
+
+
+def score_keeps_best(wins, clean):
+    """True when the new 20-match score is at least 4 wins and 4 clean wins."""
+    return (clean, wins) >= (BEST_CLEAN, BEST_WINS)
+
+
+def train(env_cls, timesteps, minutes):
+    from stable_baselines3 import PPO
+    from stable_baselines3.common.callbacks import BaseCallback
+    from stable_baselines3.common.monitor import Monitor
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    if not os.path.exists(MODEL_PATH):
+        raise SystemExit("missing model to continue: %s" % MODEL_PATH)
+
+    class Continue(BaseCallback):
+        def __init__(self, start_ts, budget):
+            super().__init__()
+            self.start_ts = start_ts
+            self.budget = budget
+            self.t0 = time.time()
+            self.stop_reason = None
+
+        def _on_step(self):
+            if time.time() - self.t0 >= self.budget:
+                self.stop_reason = "time"
+                return False
+            return True
+
+        def _on_rollout_end(self):
+            buffer = self.model.ep_info_buffer
+            if buffer is None or len(buffer) == 0:
+                print("ep_rew_mean n/a (no finished episode yet)", flush=True)
+                return True
+            rewards = [float(ep["r"]) for ep in buffer]
+            print(
+                "ep_rew_mean %.3f  episodes %d  last %.3f"
+                % (float(np.mean(rewards)), len(rewards), rewards[-1]),
+                flush=True,
+            )
+            return True
+
+    def make():
+        return Monitor(env_cls())
+
+    env = DummyVecEnv([make])
+    model = PPO.load(MODEL_PATH, env=env, device="cpu")
+    model.ent_coef = ENT_COEF
+    start_ts = int(model.num_timesteps)
+    print("CONTINUE from", MODEL_PATH, "loaded_timesteps", start_ts, flush=True)
+    started = time.time()
+    callback = Continue(start_ts, minutes * 60.0)
+    model.learn(
+        total_timesteps=start_ts + timesteps,
+        callback=callback,
+        progress_bar=False,
+        reset_num_timesteps=False,
+    )
+    added = int(model.num_timesteps) - start_ts
+    stop_reason = callback.stop_reason or "timesteps"
+    wins, clean = evaluate(model, env_cls)
+    kept = score_keeps_best(wins, clean)
+    if kept:
+        model.save(MODEL_PATH)
+        play_path = MODEL_PATH
+        print("SAVED", MODEL_PATH, "wins=%d clean=%d" % (wins, clean), flush=True)
+    else:
+        model.save(CANNON_MODEL_PATH)
+        play_path = MODEL_PATH
+        print(
+            "KEPT", MODEL_PATH, "WROTE", CANNON_MODEL_PATH,
+            "wins=%d clean=%d" % (wins, clean),
+            flush=True,
+        )
+    elapsed = time.time() - started
+    print(
+        "DONE added=%d stop=%s wins=%d/%d clean=%d/%d kept_best=%s play=%s seconds=%.1f zip_bytes=%d"
+        % (
+            added, stop_reason, wins, EVAL_MATCHES, clean, EVAL_MATCHES,
+            kept, play_path, elapsed, os.path.getsize(play_path),
+        ),
+        flush=True,
+    )
+    env.close()
+    return wins, clean, kept
+
+
+def evaluate(model, env_cls, n=EVAL_MATCHES):
+    """Twenty deterministic matches. Returns (wins, clean_wins)."""
+    import random
+
+    rng_state = random.getstate()
+    np_state = np.random.get_state()
+    env = env_cls()
+    wins = 0
+    clean = 0
+    try:
+        for i in range(n):
+            obs, _info = env.reset(seed=20_000 + i)
+            terminated = False
+            truncated = False
+            info = {}
+            while not (terminated or truncated):
+                action, _state = model.predict(obs, deterministic=True)
+                obs, _reward, terminated, truncated, info = env.step(action)
+            standing = player_towers_standing(env.game)
+            if info.get("result") == "victory":
+                wins += 1
+                if standing == 3:
+                    clean += 1
+    finally:
+        env.close()
+        random.setstate(rng_state)
+        np.random.set_state(np_state)
+    return wins, clean
+
+
+def play():
+    """One windowed match. The policy picks an action every STEP_SECONDS."""
+    import pygame
+    from stable_baselines3 import PPO
+
+    if not os.path.exists(MODEL_PATH):
+        raise SystemExit("missing model: %s" % MODEL_PATH)
+    model = PPO.load(MODEL_PATH, device="cpu")
+    show = os.environ.get("SDL_VIDEODRIVER") != "dummy" and bool(os.environ.get("DISPLAY"))
+    game = game_mod.Game(headless=not show)
+    game.reset_match()
+    clock = pygame.time.Clock()
+    until_decision = 0.0
+    running = True
+    while running and game.result is None:
+        if until_decision <= 0.0:
+            action, _state = model.predict(observe(game), deterministic=True)
+            apply_action(game, action)
+            until_decision = STEP_SECONDS
+        dt = clock.tick(60) / 1000.0
+        if not show:
+            dt = 1.0 / 60.0
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+        game.update(dt)
+        until_decision -= dt
+        game.draw()
+        pygame.display.flip()
+    print("PLAY result", game.result, "driver", pygame.display.get_driver(), flush=True)
+    pygame.quit()
+
+
+def main():
+    global game_mod
+    parser = argparse.ArgumentParser(description="Train or watch a Clash Royale PPO agent")
+    parser.add_argument("--play", action="store_true", help="load clash_ppo2.zip and play one match")
+    parser.add_argument("--smoke", action="store_true", help="reset and one step, then stop")
+    parser.add_argument("--timesteps", type=int, default=TOTAL_TIMESTEPS)
+    parser.add_argument("--minutes", type=float, default=WALL_MINUTES)
+    args = parser.parse_args()
+    configure_display(args.play)
+    game_mod = load_game()
+    env_cls = build_env_class()
+    if args.play:
+        play()
+        return
+    smoke(env_cls)
+    if args.smoke:
+        return
+    train(env_cls, args.timesteps, args.minutes)
+
+
+if __name__ == "__main__":
+    main()
