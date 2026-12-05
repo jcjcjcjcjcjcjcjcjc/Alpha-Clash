@@ -8,22 +8,26 @@ waits a random few seconds, then plays a random affordable card on a random
 legal tile. That timer still runs inside the sim. Combat, projectiles, and
 elixir are not skipped.
 
-`python train_clash2.py --self-play` does not use that random opponent. It
+`python train_clash.py --self-play` does not use that random opponent. It
 loads this same zip and these same hyperparameters, then plays two independent
-Gaussian perturbations of the policy against each other. The noise scale is
-ent_coef. The winner's weights are kept. A draw keeps the side with more
-towers, then more tower damage, otherwise the unperturbed parent. Collected
-winners are averaged and perturbed again. The two best distinct winners are
-also written to clash_ppo2_a.zip and clash_ppo2_b.zip when that run finishes.
-clash_ppo2.zip is overwritten only when a fresh 20-match eval wins more
-games than the same eval of the weights loaded at the start. Clean wins do
-not count. Importing this file does not start that loop.
+Gaussian perturbations of the current parent against that unperturbed parent.
+The noise scale is ent_coef, the same constant assigned to model.ent_coef. A
+child is kept only when it beats the parent. If neither child does, the parent
+stays and both children are discarded. If both do, the better child is kept:
+a decisive win ranks above a draw, then towers destroyed, then tower damage.
+Winners are not averaged. The next parent is that kept child, or the parent
+when neither child won. The two best distinct kept children are also written
+to clash_ppo2_a.zip and clash_ppo2_b.zip when that run finishes.
+clash_ppo2.zip is overwritten only when a fresh 20-match eval against the
+random bot wins more games than the same eval of the weights loaded at the
+start. Clean wins do not count. Importing this file does not start that loop.
 
-`python train_clash2.py --watch-top2` loads those two zips and plays one
+`python train_clash.py --watch-top2` loads those two zips and plays one
 windowed match, A on the player side and B as the mirrored opponent. It does
 not train.
 
-Hyperparameters, unchanged from the first run:
+Hyperparameters. ent_coef is model.ent_coef and the standard deviation of the
+Gaussian noise on self-play child weights:
 
     algorithm     Stable-Baselines3 PPO, MlpPolicy
     learning_rate 3e-4
@@ -33,7 +37,7 @@ Hyperparameters, unchanged from the first run:
     gamma         0.995
     gae_lambda    0.95
     clip_range    0.2
-    ent_coef      0.08
+    ent_coef      0.16
     vf_coef       0.5
 
 Each env step advances 2.0 seconds of match time. Action 0 plays nothing.
@@ -138,7 +142,7 @@ N_EPOCHS = 10
 GAMMA = 0.995
 GAE_LAMBDA = 0.95
 CLIP_RANGE = 0.2
-ENT_COEF = 0.08
+ENT_COEF = 0.16
 VF_COEF = 0.5
 TOTAL_TIMESTEPS = 200_000
 EVAL_MATCHES = 20
@@ -651,7 +655,7 @@ def _copy_vectors(vectors):
 
 
 def _perturb_parameters(vectors, rng):
-    """Independent Gaussian weight noise. The scale is ENT_COEF, not a new temperature."""
+    """Independent Gaussian weight noise. The scale is ENT_COEF, the same value as model.ent_coef."""
     noisy = []
     for values in vectors:
         noise = rng.normal(0.0, float(ENT_COEF), size=values.shape)
@@ -659,41 +663,41 @@ def _perturb_parameters(vectors, rng):
     return noisy
 
 
-def _average_parameters(population):
-    """Mean of winning weight vectors, one tensor at a time."""
-    count = float(len(population))
-    averaged = []
-    for index in range(len(population[0])):
-        total = np.zeros_like(population[0][index], dtype=np.float64)
-        for vectors in population:
-            total += vectors[index]
-        averaged.append((total / count).astype(population[0][index].dtype, copy=False))
-    return averaged
+def _side_rank(game, side):
+    """Rank one side: decisive win, then towers destroyed, then tower damage.
 
-
-def _keep_match_weights(game, parent, left, right):
-    """Keep the winner. A draw uses towers, then tower damage, else the parent.
-
-    Left is the player side. Right is the opponent. towers_destroyed and
-    tower_damage count what that side did to the other.
+    A decisive win is victory for the player and defeat for the enemy. Towers
+    and damage are what that side did to the other. A higher tuple is better,
+    so a win outranks a draw before either tiebreak.
     """
-    if game.result == "victory":
-        return left, "left"
-    if game.result == "defeat":
-        return right, "right"
-    left_towers = game.towers_destroyed["player"]
-    right_towers = game.towers_destroyed["enemy"]
-    if left_towers != right_towers:
-        if left_towers > right_towers:
-            return left, "left-towers"
-        return right, "right-towers"
-    left_damage = game.tower_damage["player"]
-    right_damage = game.tower_damage["enemy"]
-    if left_damage != right_damage:
-        if left_damage > right_damage:
-            return left, "left-damage"
-        return right, "right-damage"
-    return parent, "parent"
+    if side == "player":
+        decisive = game.result == "victory"
+        key = "player"
+    else:
+        decisive = game.result == "defeat"
+        key = "enemy"
+    return (
+        1 if decisive else 0,
+        int(game.towers_destroyed[key]),
+        float(game.tower_damage[key]),
+    )
+
+
+def _next_parent(parent, left, right, left_rank, left_parent_rank, right_rank, right_parent_rank):
+    """Pick the next parent. Returns (weights, reason, kept_rank or None).
+
+    A child is kept only when its rank strictly beats the unperturbed parent
+    from that same match. If neither does, the parent is returned unchanged.
+    If both do, the better rank is kept: win, then towers, then tower damage.
+    An equal rank keeps the first child.
+    """
+    left_beats = left_rank > left_parent_rank
+    right_beats = right_rank > right_parent_rank
+    if left_beats and (not right_beats or left_rank >= right_rank):
+        return _copy_vectors(left), "left", left_rank
+    if right_beats:
+        return _copy_vectors(right), "right", right_rank
+    return parent, "parent", None
 
 
 def _as_action(action):
@@ -737,34 +741,20 @@ def _same_vectors(left, right):
     return all(np.array_equal(a, b) for a, b in zip(left, right))
 
 
-def _winner_record(game, vectors, reason):
-    """None when the parent was kept. A decisive result outranks a draw."""
-    if reason == "parent" or reason is None:
-        return None
-    if reason.startswith("left"):
-        towers = game.towers_destroyed["player"]
-        damage = game.tower_damage["player"]
-    else:
-        towers = game.towers_destroyed["enemy"]
-        damage = game.tower_damage["enemy"]
-    return {
+def _consider_winner(winners, vectors, rank):
+    """Keep distinct children that beat their parent. Same weights keep the better rank."""
+    win, towers, damage = rank
+    record = {
         "vectors": _copy_vectors(vectors),
-        "win": 1 if reason in ("left", "right") else 0,
+        "win": int(win),
         "towers": int(towers),
         "damage": float(damage),
     }
-
-
-def _consider_winner(winners, game, vectors, reason):
-    """Keep distinct winners. The same weights keep their better score."""
-    record = _winner_record(game, vectors, reason)
-    if record is None:
-        return
-    rank = (record["win"], record["towers"], record["damage"])
+    score = (record["win"], record["towers"], record["damage"])
     for existing in winners:
         if _same_vectors(existing["vectors"], record["vectors"]):
             old = (existing["win"], existing["towers"], existing["damage"])
-            if rank > old:
+            if score > old:
                 existing["win"] = record["win"]
                 existing["towers"] = record["towers"]
                 existing["damage"] = record["damage"]
@@ -773,7 +763,7 @@ def _consider_winner(winners, game, vectors, reason):
 
 
 def _save_top_champions(model, keys, winners):
-    """Write the two best distinct winners. Does not touch clash_ppo2.zip."""
+    """Write the two best distinct kept children. Does not touch clash_ppo2.zip."""
     ranked = sorted(
         winners,
         key=lambda rec: (rec["win"], rec["towers"], rec["damage"]),
@@ -799,14 +789,20 @@ def _save_top_champions(model, keys, winners):
 
 
 def train_self_play(env_cls, timesteps, minutes):
-    """Play perturbed copies of the loaded PPO policy against each other.
+    """Play two noisy children against the unperturbed parent.
 
     Not called on import, and not what the default trainer runs. Does not call
-    model.learn(). The random opponent does not act in these matches. Winners
-    are still averaged for the next parent. The two best distinct winners are
+    model.learn(). The random opponent does not act in these matches. Each
+    generation perturbs the current parent twice. Gaussian noise uses ENT_COEF,
+    the same constant as model.ent_coef. A child replaces the parent only when
+    its match rank is strictly better: decisive win, then towers destroyed,
+    then tower damage. If neither child beats the parent, both are discarded.
+    If both do, the better rank is kept, and an equal rank keeps the first
+    child. Winners are not averaged. The two best distinct kept children are
     written to clash_ppo2_a.zip and clash_ppo2_b.zip when the run finishes.
-    clash_ppo2.zip is overwritten only when the new 20-match win count is
-    strictly higher than the count for the weights loaded at the start.
+    clash_ppo2.zip is overwritten only when the new 20-match win count against
+    the random bot is strictly higher than the count for the weights loaded
+    at the start.
     """
     from stable_baselines3 import PPO
 
@@ -823,7 +819,7 @@ def train_self_play(env_cls, timesteps, minutes):
         % (before_wins, EVAL_MATCHES, before_clean),
         flush=True,
     )
-    keys, original = _policy_snapshot(model)
+    keys, parent = _policy_snapshot(model)
     winners = []
     steps = 0
     started = time.time()
@@ -833,31 +829,33 @@ def train_self_play(env_cls, timesteps, minutes):
     print("SELF-PLAY from", MODEL_PATH, "noise", ENT_COEF, flush=True)
     try:
         while steps < timesteps and (time.time() - started) < budget:
-            if len(winners) >= 2:
-                base = _average_parameters([rec["vectors"] for rec in winners])
-            elif winners:
-                base = winners[0]["vectors"]
-            else:
-                base = original
-            # Re-perturb the parent, or the average of winners, into two opponents.
-            left = _perturb_parameters(base, rng)
-            right = _perturb_parameters(base, rng)
-            steps += _play_self_match(model, game, keys, left, right)
-            kept, reason = _keep_match_weights(game, base, left, right)
-            _consider_winner(winners, game, kept, reason)
+            # Children are noisy copies. The parent they face is not perturbed.
+            left = _perturb_parameters(parent, rng)
+            right = _perturb_parameters(parent, rng)
+            steps += _play_self_match(model, game, keys, left, parent)
+            left_rank = _side_rank(game, "player")
+            left_parent_rank = _side_rank(game, "enemy")
+            steps += _play_self_match(model, game, keys, right, parent)
+            right_rank = _side_rank(game, "player")
+            right_parent_rank = _side_rank(game, "enemy")
+            parent, reason, kept_rank = _next_parent(
+                parent, left, right,
+                left_rank, left_parent_rank,
+                right_rank, right_parent_rank,
+            )
+            if kept_rank is not None:
+                _consider_winner(winners, parent, kept_rank)
             print(
-                "SELF-PLAY steps %d/%d reason %s winners %d result %s"
-                % (steps, timesteps, reason, len(winners), game.result),
+                "SELF-PLAY steps %d/%d reason %s winners %d left_beats %d right_beats %d"
+                % (
+                    steps, timesteps, reason, len(winners),
+                    int(left_rank > left_parent_rank),
+                    int(right_rank > right_parent_rank),
+                ),
                 flush=True,
             )
-        if len(winners) >= 2:
-            final = _average_parameters([rec["vectors"] for rec in winners])
-        elif winners:
-            final = winners[0]["vectors"]
-        else:
-            final = original
         _save_top_champions(model, keys, winners)
-        _load_policy_vectors(model, keys, final)
+        _load_policy_vectors(model, keys, parent)
         wins, clean = evaluate(model, env_cls)
         print(
             "AFTER", MODEL_PATH,
@@ -950,7 +948,7 @@ def main():
     parser.add_argument(
         "--self-play",
         action="store_true",
-        help="two perturbed copies of the policy play each other; not the random opponent",
+        help="two ent_coef-noised children play the unperturbed parent; not the random opponent",
     )
     parser.add_argument(
         "--watch-top2",
