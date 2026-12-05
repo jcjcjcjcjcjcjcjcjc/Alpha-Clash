@@ -303,6 +303,8 @@ class Actor:
     active: bool = True
     alive: bool = True
     engaged: bool = False
+    # Set only while an archer is shooting this actor. Other kinds leave it empty.
+    locked_target: Actor | None = None
 
     def footprint(self):
         half = self.size / 2.0
@@ -1008,6 +1010,21 @@ class Game:
     def _choose_target(self, actor):
         if actor.kind == "king" and not actor.active:
             return None
+        # An archer keeps the unit it is already shooting. A troop that walks
+        # closer does not pull the shot off. The next target is chosen only
+        # after this one is dead or no longer on the field. Knights, giants,
+        # cannons, and towers still pick the nearest legal target every step.
+        if actor.kind == "archer":
+            locked = actor.locked_target
+            if (
+                locked is not None
+                and locked.side != actor.side
+                and locked.alive
+                and locked.hp > 0
+                and any(other is locked for other in self._all())
+            ):
+                return locked
+            actor.locked_target = None
         enemy = "enemy" if actor.side == "player" else "player"
         troops = []
         buildings = []
@@ -1031,28 +1048,41 @@ class Game:
         if actor.target_mode == "buildings":
             seen = [b for b in buildings if self._gap(actor, b) <= actor.sight]
             if seen:
-                return nearest(seen)
-            return self._lane_objective(actor)
-        troop = nearest(troops)
-        building = nearest(buildings)
-        troop_d = self._gap(actor, troop) if troop is not None else None
-        building_d = self._gap(actor, building) if building is not None else None
-        troop_closer = (
-            troop is not None
-            and (building is None or troop_d < building_d)
-            and troop_d <= max(actor.sight, actor.attack_range)
-        )
-        if troop_closer:
-            return troop
-        if actor.target_mode == "troops":
-            if troop is not None and troop_d <= actor.attack_range:
-                return troop
-            return None
-        if building is not None and building_d <= actor.sight:
-            return building
-        if actor.speed <= 0:
-            return None
-        return self._lane_objective(actor)
+                chosen = nearest(seen)
+            else:
+                chosen = self._lane_objective(actor)
+        else:
+            troop = nearest(troops)
+            building = nearest(buildings)
+            troop_d = self._gap(actor, troop) if troop is not None else None
+            building_d = self._gap(actor, building) if building is not None else None
+            troop_closer = (
+                troop is not None
+                and (building is None or troop_d < building_d)
+                and troop_d <= max(actor.sight, actor.attack_range)
+            )
+            if troop_closer:
+                chosen = troop
+            elif actor.target_mode == "troops":
+                if troop is not None and troop_d <= actor.attack_range:
+                    chosen = troop
+                else:
+                    chosen = None
+            elif building is not None and building_d <= actor.sight:
+                chosen = building
+            elif actor.speed <= 0:
+                chosen = None
+            else:
+                chosen = self._lane_objective(actor)
+        if (
+            actor.kind == "archer"
+            and chosen is not None
+            and chosen.alive
+            and chosen.hp > 0
+            and self._gap(actor, chosen) <= actor.attack_range
+        ):
+            actor.locked_target = chosen
+        return chosen
 
     def _lane_objective(self, actor):
         enemy = "enemy" if actor.side == "player" else "player"
@@ -2121,6 +2151,94 @@ def test_opponent_and_retarget():
         raise AssertionError("giant did not walk past the troop, at %s" % ((giant.x, giant.y),))
 
 
+def test_archer_locks_current_target():
+    """An archer keeps shooting its current unit. A closer troop does not steal it."""
+    game = _fresh()
+    game.ai_on = False
+    for tower in game.towers:
+        tower.damage = 0
+    archer = Actor(
+        kind="archer", side="player", x=8.0, y=10.0, hp=304, max_hp=304, damage=112,
+        hit_speed=0.9, first_hit=0.5, attack_range=5.0, sight=5.5, speed=1.0,
+        radius=0.5, target_mode="ground", lane="left", color=(214, 96, 168), letter="A",
+    )
+    far = Actor(
+        kind="knight", side="enemy", x=8.0, y=13.5, hp=800, max_hp=800, damage=0,
+        hit_speed=1.2, first_hit=0.5, attack_range=1.2, sight=5.5, speed=0.0,
+        radius=0.5, target_mode="ground", lane="left", color=ENEMY_TINT, letter="K",
+    )
+    game.units.extend([archer, far])
+    assert game._gap(archer, far) <= archer.attack_range
+    assert game._choose_target(archer) is far
+    assert archer.locked_target is far
+    for _ in range(30):
+        game.update(0.05)
+        if far.hp < 800:
+            break
+    else:
+        raise AssertionError("archer never hit the first troop")
+    held = far.hp
+    near = Actor(
+        kind="knight", side="enemy", x=8.0, y=11.0, hp=800, max_hp=800, damage=0,
+        hit_speed=1.2, first_hit=0.5, attack_range=1.2, sight=5.5, speed=0.0,
+        radius=0.5, target_mode="ground", lane="left", color=ENEMY_TINT, letter="K",
+    )
+    game.units.append(near)
+    assert game._gap(archer, near) < game._gap(archer, far)
+    assert game._choose_target(archer) is far
+    for _ in range(40):
+        game.update(0.05)
+    assert near.hp == 800, near.hp
+    assert far.hp < held, far.hp
+    # A knight on the same spots still peels onto the closer troop.
+    knight = Actor(
+        kind="knight", side="player", x=8.0, y=10.0, hp=1766, max_hp=1766, damage=202,
+        hit_speed=1.2, first_hit=0.5, attack_range=1.2, sight=5.5, speed=1.0,
+        radius=0.5, target_mode="ground", lane="left", color=PLAYER_TINT, letter="K",
+    )
+    game.units.append(knight)
+    assert game._choose_target(knight) is near
+    far.hp = 0
+    far.alive = False
+    game.update(0.05)
+    assert far not in game.units
+    assert game._choose_target(archer) is near
+    assert archer.locked_target is near
+
+    # A cannon and a princess still switch to whichever troop is closer.
+    cannon_game = _fresh()
+    for tower in cannon_game.towers:
+        tower.damage = 0
+    cannon = Actor(
+        kind="cannon", side="player", x=8.0, y=10.0, hp=824, max_hp=824, damage=202,
+        hit_speed=1.0, first_hit=0.9, attack_range=5.5, sight=5.5, speed=0.0,
+        radius=0.6, target_mode="troops", lane="left", color=(120, 124, 132), letter="C",
+        lifetime=30.0,
+    )
+    far_c = Actor(
+        kind="knight", side="enemy", x=8.0, y=13.5, hp=800, max_hp=800, damage=0,
+        hit_speed=1.2, first_hit=0.5, attack_range=1.2, sight=5.5, speed=0.0,
+        radius=0.5, target_mode="ground", lane="left", color=ENEMY_TINT, letter="K",
+    )
+    cannon_game.units.extend([cannon, far_c])
+    assert cannon_game._choose_target(cannon) is far_c
+    near_c = Actor(
+        kind="knight", side="enemy", x=8.0, y=11.0, hp=800, max_hp=800, damage=0,
+        hit_speed=1.2, first_hit=0.5, attack_range=1.2, sight=5.5, speed=0.0,
+        radius=0.5, target_mode="ground", lane="left", color=ENEMY_TINT, letter="K",
+    )
+    cannon_game.units.append(near_c)
+    assert cannon_game._choose_target(cannon) is near_c
+    princess = cannon_game._princess("player", "left")
+    princess.damage = 0
+    assert cannon_game._gap(princess, far_c) <= princess.attack_range
+    assert cannon_game._gap(princess, near_c) < cannon_game._gap(princess, far_c)
+    assert cannon_game._choose_target(princess) is near_c
+    near_c.hp = 0
+    near_c.alive = False
+    assert cannon_game._choose_target(princess) is far_c
+
+
 def test_cannon_spacing():
     """A cannon whose edge would touch another living cannon is rejected."""
     game = _fresh()
@@ -2205,6 +2323,7 @@ def run_headless_tests():
         test_pocket_after_left_princess_falls,
         test_projectile_and_clock,
         test_opponent_and_retarget,
+        test_archer_locks_current_target,
         test_cannon_spacing,
     ]
     for fn in tests:
