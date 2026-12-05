@@ -79,7 +79,7 @@ import time
 
 import numpy as np
 
-GAME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Alpha_HEHEHEHA.py")
+GAME_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Alpha_Clash.py")
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2.zip")
 CHAMPION_A_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2_a.zip")
 CHAMPION_B_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clash_ppo2_b.zip")
