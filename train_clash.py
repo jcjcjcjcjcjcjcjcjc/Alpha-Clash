@@ -9,15 +9,19 @@ legal tile. That timer still runs inside the sim. Combat, projectiles, and
 elixir are not skipped.
 
 `python train_clash.py --self-play` does not use that random opponent. It
-loads this same zip and these same hyperparameters, then plays two independent
-Gaussian perturbations of the current parent against that unperturbed parent.
-The noise scale is ent_coef, the same constant assigned to model.ent_coef. A
-child is kept only when it beats the parent. If neither child does, the parent
-stays and both children are discarded. If both do, the better child is kept:
-a decisive win ranks above a draw, then towers destroyed, then tower damage.
-Winners are not averaged. The next parent is that kept child, or the parent
-when neither child won. The two best distinct kept children are also written
-to clash_ppo2_a.zip and clash_ppo2_b.zip when that run finishes.
+loads this same zip and these same hyperparameters, then plays one Gaussian
+perturbation of the current parent against that unperturbed parent. The
+noise scale is ent_coef, the same constant assigned to model.ent_coef.
+Each trial samples one child. The previous loop played two matches per
+trial and stopped at `timesteps` decision steps or `minutes` of wall clock.
+This loop starts half that many trials. Each trial is five matches, so the
+decision-step cap is 5/4 of `timesteps` and the wall-clock cap is 5/4 of
+`minutes`. The random-bot trainer still uses the full `timesteps` and
+`minutes`. The child replaces the parent only when it wins at least 4 of
+the 5 matches. A draw is not a win. Otherwise the parent stays. The run
+prints how many of those 5-game series were won, meaning children with 4
+or 5 wins. The two best distinct kept children are also written to
+clash_ppo2_a.zip and clash_ppo2_b.zip when that run finishes.
 clash_ppo2.zip is overwritten only when a fresh 20-match eval against the
 random bot wins more games than the same eval of the weights loaded at the
 start. Clean wins do not count. Importing this file does not start that loop.
@@ -37,7 +41,7 @@ Gaussian noise on self-play child weights:
     gamma         0.995
     gae_lambda    0.95
     clip_range    0.2
-    ent_coef      0.16
+    ent_coef      0.32
     vf_coef       0.5
 
 Each env step advances 2.0 seconds of match time. Action 0 plays nothing.
@@ -142,11 +146,15 @@ N_EPOCHS = 10
 GAMMA = 0.995
 GAE_LAMBDA = 0.95
 CLIP_RANGE = 0.2
-ENT_COEF = 0.16
+ENT_COEF = 0.32
 VF_COEF = 0.5
 TOTAL_TIMESTEPS = 200_000
 EVAL_MATCHES = 20
 WALL_MINUTES = 30.0
+# One self-play trial. The child plays the unperturbed parent this many
+# times and replaces it only with at least SERIES_WINS_TO_KEEP wins.
+SERIES_MATCHES = 5
+SERIES_WINS_TO_KEEP = 4
 
 
 def configure_display(play):
@@ -663,41 +671,35 @@ def _perturb_parameters(vectors, rng):
     return noisy
 
 
-def _side_rank(game, side):
-    """Rank one side: decisive win, then towers destroyed, then tower damage.
+def _child_match_won(result):
+    """True only when the child, playing the player side, won the match.
 
-    A decisive win is victory for the player and defeat for the enemy. Towers
-    and damage are what that side did to the other. A higher tuple is better,
-    so a win outranks a draw before either tiebreak.
+    A draw is not a win. A defeat is not a win.
     """
-    if side == "player":
-        decisive = game.result == "victory"
-        key = "player"
-    else:
-        decisive = game.result == "defeat"
-        key = "enemy"
-    return (
-        1 if decisive else 0,
-        int(game.towers_destroyed[key]),
-        float(game.tower_damage[key]),
-    )
+    return result == "victory"
 
 
-def _next_parent(parent, left, right, left_rank, left_parent_rank, right_rank, right_parent_rank):
-    """Pick the next parent. Returns (weights, reason, kept_rank or None).
+def _series_replaces_parent(child_wins):
+    """True when the child won at least 4 of the 5 matches."""
+    return child_wins >= SERIES_WINS_TO_KEEP
 
-    A child is kept only when its rank strictly beats the unperturbed parent
-    from that same match. If neither does, the parent is returned unchanged.
-    If both do, the better rank is kept: win, then towers, then tower damage.
-    An equal rank keeps the first child.
+
+def _self_play_limits(timesteps, minutes):
+    """Decision steps and seconds for half as many trials as the old loop.
+
+    The previous loop played two matches per trial and stopped at `timesteps`
+    decision steps or `minutes` of wall clock. Each trial here plays
+    SERIES_MATCHES matches, so both caps scale by
+    SERIES_MATCHES / 2 / 2 (five matches in place of two, then half the
+    trials). With five matches that factor is 5/4. train() does not use
+    these limits.
     """
-    left_beats = left_rank > left_parent_rank
-    right_beats = right_rank > right_parent_rank
-    if left_beats and (not right_beats or left_rank >= right_rank):
-        return _copy_vectors(left), "left", left_rank
-    if right_beats:
-        return _copy_vectors(right), "right", right_rank
-    return parent, "parent", None
+    # Two matches per old trial, and half as many trials.
+    old_matches_per_trial = 2
+    denom = old_matches_per_trial * 2
+    scaled_steps = (int(timesteps) * SERIES_MATCHES) // denom
+    scaled_seconds = float(minutes) * 60.0 * float(SERIES_MATCHES) / float(denom)
+    return scaled_steps, scaled_seconds
 
 
 def _as_action(action):
@@ -742,7 +744,7 @@ def _same_vectors(left, right):
 
 
 def _consider_winner(winners, vectors, rank):
-    """Keep distinct children that beat their parent. Same weights keep the better rank."""
+    """Keep distinct children that won a 5-game series. Same weights keep the better rank."""
     win, towers, damage = rank
     record = {
         "vectors": _copy_vectors(vectors),
@@ -789,20 +791,23 @@ def _save_top_champions(model, keys, winners):
 
 
 def train_self_play(env_cls, timesteps, minutes):
-    """Play two noisy children against the unperturbed parent.
+    """Play one noisy child against the unperturbed parent for five matches.
 
     Not called on import, and not what the default trainer runs. Does not call
     model.learn(). The random opponent does not act in these matches. Each
-    generation perturbs the current parent twice. Gaussian noise uses ENT_COEF,
-    the same constant as model.ent_coef. A child replaces the parent only when
-    its match rank is strictly better: decisive win, then towers destroyed,
-    then tower damage. If neither child beats the parent, both are discarded.
-    If both do, the better rank is kept, and an equal rank keeps the first
-    child. Winners are not averaged. The two best distinct kept children are
-    written to clash_ppo2_a.zip and clash_ppo2_b.zip when the run finishes.
+    trial perturbs the current parent once. Gaussian noise uses ENT_COEF,
+    the same constant as model.ent_coef. The child replaces the parent only
+    when it wins at least 4 of 5 matches. A draw is not a win. Otherwise the
+    parent stays. The loop runs half as many trials as the previous loop,
+    which played two matches per trial. The step and wall-clock caps are
+    5/4 of `timesteps` and `minutes` so that count stays at half after each
+    trial grew from two matches to five. train() still uses the full timestep
+    and minute budget. The two best distinct kept children are written to
+    clash_ppo2_a.zip and clash_ppo2_b.zip when the run finishes.
     clash_ppo2.zip is overwritten only when the new 20-match win count against
     the random bot is strictly higher than the count for the weights loaded
-    at the start.
+    at the start. The number of series won (4 or 5 child wins) is printed
+    at the end.
     """
     from stable_baselines3 import PPO
 
@@ -822,35 +827,45 @@ def train_self_play(env_cls, timesteps, minutes):
     keys, parent = _policy_snapshot(model)
     winners = []
     steps = 0
+    trials = 0
+    series_won = 0
     started = time.time()
-    budget = minutes * 60.0
+    step_budget, time_budget = _self_play_limits(timesteps, minutes)
     rng = np.random.default_rng()
     game = game_mod.Game(headless=True)
-    print("SELF-PLAY from", MODEL_PATH, "noise", ENT_COEF, flush=True)
+    print(
+        "SELF-PLAY from", MODEL_PATH,
+        "noise", ENT_COEF,
+        "step_budget", step_budget,
+        "seconds", round(time_budget, 1),
+        flush=True,
+    )
     try:
-        while steps < timesteps and (time.time() - started) < budget:
-            # Children are noisy copies. The parent they face is not perturbed.
-            left = _perturb_parameters(parent, rng)
-            right = _perturb_parameters(parent, rng)
-            steps += _play_self_match(model, game, keys, left, parent)
-            left_rank = _side_rank(game, "player")
-            left_parent_rank = _side_rank(game, "enemy")
-            steps += _play_self_match(model, game, keys, right, parent)
-            right_rank = _side_rank(game, "player")
-            right_parent_rank = _side_rank(game, "enemy")
-            parent, reason, kept_rank = _next_parent(
-                parent, left, right,
-                left_rank, left_parent_rank,
-                right_rank, right_parent_rank,
-            )
-            if kept_rank is not None:
-                _consider_winner(winners, parent, kept_rank)
+        while steps < step_budget and (time.time() - started) < time_budget:
+            # One child. The parent it faces is not perturbed.
+            child = _perturb_parameters(parent, rng)
+            child_wins = 0
+            towers = 0
+            damage = 0.0
+            for _match in range(SERIES_MATCHES):
+                steps += _play_self_match(model, game, keys, child, parent)
+                if _child_match_won(game.result):
+                    child_wins += 1
+                towers += int(game.towers_destroyed["player"])
+                damage += float(game.tower_damage["player"])
+            trials += 1
+            if _series_replaces_parent(child_wins):
+                parent = _copy_vectors(child)
+                series_won += 1
+                _consider_winner(winners, parent, (child_wins, towers, damage))
+                reason = "child"
+            else:
+                reason = "parent"
             print(
-                "SELF-PLAY steps %d/%d reason %s winners %d left_beats %d right_beats %d"
+                "SELF-PLAY steps %d/%d trials %d reason %s child_wins %d/%d series_won %d"
                 % (
-                    steps, timesteps, reason, len(winners),
-                    int(left_rank > left_parent_rank),
-                    int(right_rank > right_parent_rank),
+                    steps, step_budget, trials, reason,
+                    child_wins, SERIES_MATCHES, series_won,
                 ),
                 flush=True,
             )
@@ -865,11 +880,16 @@ def train_self_play(env_cls, timesteps, minutes):
         kept = _save_main_if_more_wins(model, before_wins, wins)
         elapsed = time.time() - started
         print(
-            "SELF-PLAY DONE steps=%d winners=%d before_wins=%d after_wins=%d/%d kept=%s play=%s seconds=%.1f"
+            "SELF-PLAY DONE steps=%d trials=%d series_won=%d winners=%d before_wins=%d after_wins=%d/%d kept=%s play=%s seconds=%.1f"
             % (
-                steps, len(winners), before_wins, wins, EVAL_MATCHES,
+                steps, trials, series_won, len(winners), before_wins, wins, EVAL_MATCHES,
                 kept, MODEL_PATH, elapsed,
             ),
+            flush=True,
+        )
+        print(
+            "SELF-PLAY series won %d (children with 4 or 5 wins out of 5)"
+            % series_won,
             flush=True,
         )
         return wins, clean, kept
@@ -948,7 +968,7 @@ def main():
     parser.add_argument(
         "--self-play",
         action="store_true",
-        help="two ent_coef-noised children play the unperturbed parent; not the random opponent",
+        help="one ent_coef-noised child plays five matches against the unperturbed parent",
     )
     parser.add_argument(
         "--watch-top2",
