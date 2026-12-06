@@ -9,9 +9,10 @@ legal tile. That timer still runs inside the sim. Combat, projectiles, and
 elixir are not skipped.
 
 `python train_clash.py --self-play` does not use that random opponent. It
-loads this same zip and these same hyperparameters, then plays one Gaussian
-perturbation of the current parent against that unperturbed parent. The
-noise scale is ent_coef, the same constant assigned to model.ent_coef.
+loads this same zip, then plays one Gaussian perturbation of the current
+parent against that unperturbed parent. The noise scale is
+SELF_PLAY_ENT_COEF, the same constant assigned to the self-play model's
+ent_coef. The random-bot trainer uses ENT_COEF.
 Each trial samples one child. The previous loop played two matches per
 trial and stopped at `timesteps` decision steps or `minutes` of wall clock.
 This loop starts half that many trials. Each trial is five matches, so the
@@ -30,18 +31,20 @@ start. Clean wins do not count. Importing this file does not start that loop.
 windowed match, A on the player side and B as the mirrored opponent. It does
 not train.
 
-Hyperparameters. ent_coef is model.ent_coef and the standard deviation of the
-Gaussian noise on self-play child weights:
+Hyperparameters. Random-bot ent_coef is ENT_COEF. Self-play ent_coef is
+SELF_PLAY_ENT_COEF, also the standard deviation of the Gaussian noise on
+self-play child weights. train() assigns gamma and ent_coef after PPO.load:
 
     algorithm     Stable-Baselines3 PPO, MlpPolicy
     learning_rate 3e-4
     n_steps       4096
     batch_size    512
     n_epochs      10
-    gamma         0.995
+    gamma         0.93
     gae_lambda    0.95
     clip_range    0.2
-    ent_coef      0.32
+    ent_coef      0.1 for the random-bot trainer
+    self-play     ent_coef 0.1 for model.ent_coef and child noise
     vf_coef       0.5
 
 Each env step advances 2.0 seconds of match time. Action 0 plays nothing.
@@ -143,10 +146,12 @@ LEARNING_RATE = 3e-4
 N_STEPS = 4096
 BATCH_SIZE = 512
 N_EPOCHS = 10
-GAMMA = 0.995
+GAMMA = 0.93
 GAE_LAMBDA = 0.95
 CLIP_RANGE = 0.2
-ENT_COEF = 0.32
+ENT_COEF = 0.1
+# Self-play only. The random-bot trainer keeps ENT_COEF.
+SELF_PLAY_ENT_COEF = 0.1
 VF_COEF = 0.5
 TOTAL_TIMESTEPS = 200_000
 EVAL_MATCHES = 20
@@ -531,6 +536,7 @@ def train(env_cls, timesteps, minutes):
 
     env = DummyVecEnv([make])
     model = PPO.load(MODEL_PATH, env=env, device="cpu")
+    model.gamma = GAMMA
     model.ent_coef = ENT_COEF
     before_wins, before_clean = evaluate(model, env_cls)
     print(
@@ -663,10 +669,10 @@ def _copy_vectors(vectors):
 
 
 def _perturb_parameters(vectors, rng):
-    """Independent Gaussian weight noise. The scale is ENT_COEF, the same value as model.ent_coef."""
+    """Independent Gaussian weight noise. The scale is SELF_PLAY_ENT_COEF."""
     noisy = []
     for values in vectors:
-        noise = rng.normal(0.0, float(ENT_COEF), size=values.shape)
+        noise = rng.normal(0.0, float(SELF_PLAY_ENT_COEF), size=values.shape)
         noisy.append((values + noise).astype(values.dtype, copy=False))
     return noisy
 
@@ -795,8 +801,9 @@ def train_self_play(env_cls, timesteps, minutes):
 
     Not called on import, and not what the default trainer runs. Does not call
     model.learn(). The random opponent does not act in these matches. Each
-    trial perturbs the current parent once. Gaussian noise uses ENT_COEF,
-    the same constant as model.ent_coef. The child replaces the parent only
+    trial perturbs the current parent once. Gaussian noise uses
+    SELF_PLAY_ENT_COEF, the same constant as the self-play model's ent_coef.
+    The child replaces the parent only
     when it wins at least 4 of 5 matches. A draw is not a win. Otherwise the
     parent stays. The loop runs half as many trials as the previous loop,
     which played two matches per trial. The step and wall-clock caps are
@@ -816,7 +823,7 @@ def train_self_play(env_cls, timesteps, minutes):
         raise SystemExit("missing model to continue: %s" % MODEL_PATH)
 
     model = PPO.load(MODEL_PATH, device="cpu")
-    model.ent_coef = ENT_COEF
+    model.ent_coef = SELF_PLAY_ENT_COEF
     before_wins, before_clean = evaluate(model, env_cls)
     print(
         "BEFORE", MODEL_PATH,
@@ -835,7 +842,7 @@ def train_self_play(env_cls, timesteps, minutes):
     game = game_mod.Game(headless=True)
     print(
         "SELF-PLAY from", MODEL_PATH,
-        "noise", ENT_COEF,
+        "noise", SELF_PLAY_ENT_COEF,
         "step_budget", step_budget,
         "seconds", round(time_budget, 1),
         flush=True,
@@ -968,7 +975,7 @@ def main():
     parser.add_argument(
         "--self-play",
         action="store_true",
-        help="one ent_coef-noised child plays five matches against the unperturbed parent",
+        help="one SELF_PLAY_ENT_COEF-noised child plays five matches against the unperturbed parent",
     )
     parser.add_argument(
         "--watch-top2",
