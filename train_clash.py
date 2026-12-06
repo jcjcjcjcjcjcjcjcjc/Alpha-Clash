@@ -43,8 +43,8 @@ self-play child weights. train() assigns gamma and ent_coef after PPO.load:
     gamma         0.93
     gae_lambda    0.95
     clip_range    0.2
-    ent_coef      0.12 for the random-bot trainer
-    self-play     ent_coef 0.24 for model.ent_coef and child noise
+    ent_coef      0.1 for the random-bot trainer
+    self-play     ent_coef 0.1 for model.ent_coef and child noise
     vf_coef       0.5
 
 Each env step advances 2.0 seconds of match time. Action 0 plays nothing.
@@ -149,9 +149,9 @@ N_EPOCHS = 10
 GAMMA = 0.93
 GAE_LAMBDA = 0.95
 CLIP_RANGE = 0.2
-ENT_COEF = 0.12
+ENT_COEF = 0.1
 # Self-play only. The random-bot trainer keeps ENT_COEF.
-SELF_PLAY_ENT_COEF = 0.24
+SELF_PLAY_ENT_COEF = 0.1
 VF_COEF = 0.5
 TOTAL_TIMESTEPS = 200_000
 EVAL_MATCHES = 20
